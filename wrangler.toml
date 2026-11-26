@@ -2,12 +2,13 @@ name = "mommy-knows-shop"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"] # needed for @ton/core (uses Buffer) to build the on-chain payment comment
+workers_dev = false # bot shut down: no public URL. Set true (and re-run /setup) to bring it back
 
 # Mini app HTML is inlined into the Worker (see src/index.js); /api/* and /webhook go to the Worker too.
 
 # Polls TON for incoming GRAM payments once a minute; see scheduled() in src/index.js.
 [triggers]
-crons = ["* * * * *"]
+crons = [] # bot shut down; restore ["* * * * *"] to poll GRAM payments again
 
 [[d1_databases]]
 binding = "DB"
