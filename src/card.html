@@ -33,7 +33,6 @@ function render(){
     h+='</div>';
   }
   if(p.s==='paid')h+='<div class=m>✅ Paid '+p.g+' GRAM</div>';
-  else if(p.s==='cod'&&S.st!=='cancelled')h+='<div class=m>💵 Cash on delivery</div>';
   else if(p.s==='refunded')h+='<div class=m>💸 GRAM payment refunded</div>';
   else if(p.s==='review')h+='<div class=m>⚠️ Payment needs a manual check. We will contact you.</div>';
   else if(!done&&p.s==='sent')h+='<div class=g>'+p.g+' GRAM</div><p class=m>⏳ Payment sent. Confirming on the blockchain, usually about a minute.</p>'+btn('k','Check status','l');
@@ -41,13 +40,12 @@ function render(){
     h+='<div class=g>'+p.g+' GRAM</div>';
     if(left()>0){
       h+='<div class=m>Price locked for <span id=t>'+clock()+'</span></div>';
-      h+=W.wallet?btn('p','Pay with Wallet'):'<p class=m>Telegram Wallet is not available in this app. Update Telegram or pay cash.</p>';
+      h+=W.wallet?btn('p','Pay with Wallet'):'<p class=m>Telegram Wallet is not available in this app. Update Telegram, or pay from the shop: My orders.</p>';
     }else h+='<div class=m>This price has expired.</div>'+btn('n','Get a new price');
-    h+=btn('c','Pay cash on delivery instead','l');
   }
   if(done){
-    if(ask)h+='<p class=m>Same items to the same address, '+(ask==='g'?'paid with GRAM':'cash on delivery')+'. New prices apply.</p>'+btn('y','Confirm order')+btn('x','Back','l');
-    else{h+=btn('ac','🔁 Order again · cash');if(W.wallet)h+=btn('ag','🔁 Order again · GRAM','l')}
+    if(ask)h+='<p class=m>Same items to the same address, paid with GRAM. New prices apply.</p>'+btn('y','Confirm order')+btn('x','Back','l');
+    else if(W.wallet)h+=btn('ag','🔁 Order again');
   }
   if(note)h+='<div class=m>'+e(note)+'</div>';
   v.innerHTML=h;
@@ -73,9 +71,8 @@ v.onclick=function(ev){
     return W.wallet.sendTransaction(r,'paid:'+o).then(take);
   }));
   else if(id==='n')run(W.request('new:'+o).then(take));
-  else if(id==='c')run(W.request('cod:'+o).then(take));
   else if(id==='k')run(W.request('st:'+o).then(take));
-  else if(id==='ac'||id==='ag'){ask=id==='ag'?'g':'c';note='';render()}
+  else if(id==='ag'){ask='g';note='';render()}
   else if(id==='x'){ask='';render()}
   else if(id==='y')run(W.request('again:'+o+':'+ask).then(take));
 };

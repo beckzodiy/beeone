@@ -4,7 +4,9 @@ import indexHtml from '../public/index.html';
 import { PANTS_L_IMG, PANTS_M_IMG, PANTS_XL_IMG, PANTS_XXL_IMG, PANTS_XXXL_IMG, TAPE_NB_IMG, TAPE_S_IMG, TAPE_M_IMG, TAPE_L_IMG, TAPE_XL_IMG, TAPE_XXL_IMG } from './product-images.js';
 import { tg } from './telegram.js';
 import { aed, esc, getAgent, getAgentByUser, orderText, adminButtons, notifyAdmin } from './common.js';
-import { createGramQuote, handleWidgetQuery, handleGramCallback, pollGramPayments, pushCheckoutState } from './gram.js';
+import { createGramQuote, handleWidgetQuery, handleGramCallback, pollGramPayments, pushCheckoutState, getOrder, isPayable, requote, buildPayTransaction } from './gram.js';
+import tonconnectUiJs from './vendor/tonconnect-ui-3.1.0.min.js.txt';
+import iconPng from './vendor/icon.bin';
 import { sendCard, moveCard } from './card.js';
 
 // ---- Catalog: edit names / prices here (server-side prices are the only ones trusted) ----
@@ -126,77 +128,70 @@ async function createOrder(env, body, tgUser) {
   if (!items.length) return { error: 'Cart is empty' };
   if (!name || !address || !/^\+?[0-9 ()-]{7,20}$/.test(phone)) return { error: 'Please fill name, valid phone and address' };
 
-  const paymentMethod = body.payment_method === 'gram' ? 'gram' : 'cod';
-  // The pay widget is delivered as a Telegram message, so GRAM only works for orders placed inside Telegram.
-  if (paymentMethod === 'gram' && !tgUser) return { error: 'Pay with GRAM only works inside the Telegram app — open the bot, or choose cash on delivery' };
-
-  let agentCode = null;
-  if (tgUser) {
-    const user = await upsertUser(env, tgUser);
-    agentCode = await attachReferral(env, user, body.ref);
-  } else {
-    const c = cleanCode(body.ref);
-    if (c && (await getAgent(env, c))) agentCode = c; // website order: ref from link only
-  }
-  return placeOrder(env, { tgUser, items, name, phone, address, note, agentCode, paymentMethod });
+  // Every order is paid with GRAM from the customer's Telegram wallet, so orders come only from inside Telegram.
+  if (!tgUser) return { error: 'Open the shop inside Telegram to order and pay with GRAM.' };
+  const user = await upsertUser(env, tgUser);
+  const agentCode = await attachReferral(env, user, body.ref);
+  return placeOrder(env, { tgUser, items, name, phone, address, note, agentCode });
 }
 
 // "Order again" from an order card: same items (today's prices), same contact
 // details, shown on the same card (cardMessageId) instead of a new widget.
-export async function reorderFrom(env, old, paymentMethod, cardMessageId, tgUser) {
+export async function reorderFrom(env, old, cardMessageId, tgUser) {
   const items = resolveItems(JSON.parse(old.items));
   if (!items.length) return { error: 'These products are no longer available. Open the shop to order.' };
   return placeOrder(env, {
     tgUser, items, name: old.customer_name, phone: old.phone, address: old.address, note: '',
-    agentCode: old.agent_code, paymentMethod, cardMessageId,
+    agentCode: old.agent_code, cardMessageId,
   });
 }
 
-async function placeOrder(env, { tgUser, items, name, phone, address, note, agentCode, paymentMethod, cardMessageId }) {
+async function placeOrder(env, { tgUser, items, name, phone, address, note, agentCode, cardMessageId }) {
   const total = items.reduce((s, i) => s + i.qty * i.price, 0);
   const commission = agentCode ? Math.round((total * Number(env.COMMISSION_PERCENT || 10)) / 100) : 0;
 
-  let quote = null;
-  if (paymentMethod === 'gram') {
-    try {
-      quote = await createGramQuote(env, total);
-    } catch (e) {
-      console.error('gram quote failed', e.message);
-      return { error: 'Could not get a live GRAM rate right now — please try again shortly, or choose cash on delivery' };
-    }
+  let quote;
+  try {
+    quote = await createGramQuote(env, total);
+  } catch (e) {
+    console.error('gram quote failed', e.message);
+    return { error: 'Could not get a live GRAM rate right now. Please try again in a minute.' };
   }
 
   const r = await env.DB.prepare(
     `INSERT INTO orders (user_id, customer_name, phone, address, note, items, total, agent_code, commission,
        payment_method, payment_status, gram_invoice_code, gram_amount_nanotons, gram_rate_aed, quote_expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'gram', 'awaiting', ?, ?, ?, ?)`
   ).bind(
-    tgUser?.id ?? null, name, phone, address, note, JSON.stringify(items), total, agentCode, commission,
-    paymentMethod, quote ? 'awaiting' : null,
-    quote?.invoiceCode ?? null, quote?.nanotons ?? null, quote?.rateAedPerGram ?? null, quote?.expiresAt ?? null,
+    tgUser.id, name, phone, address, note, JSON.stringify(items), total, agentCode, commission,
+    quote.invoiceCode, quote.nanotons, quote.rateAedPerGram, quote.expiresAt,
   ).run();
-  const order = await env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(r.meta.last_row_id).first();
+  const order = await getOrder(env, r.meta.last_row_id);
 
-  // The order card in the customer's chat: the tracker for every order, and the checkout for GRAM.
-  const carded = tgUser && (cardMessageId ? await moveCard(env, order, cardMessageId) : await sendCard(env, order));
-  if (paymentMethod === 'gram') {
-    // GRAM is paid only inside the card, so without one there is no order.
-    if (!carded) {
-      await env.DB.prepare('DELETE FROM orders WHERE id = ?').bind(order.id).run();
-      return { error: 'Telegram did not open the GRAM payment widget right now. Please choose cash on delivery, or try again later.' };
+  // The order card in the customer's chat: tracker + GRAM checkout. While Telegram refuses
+  // new widgets for this bot, the customer pays in the Mini App instead (TON Connect), so the
+  // order stands either way. Admin and agent hear about it once the payment clears on-chain.
+  const carded = cardMessageId ? await moveCard(env, order, cardMessageId) : await sendCard(env, order);
+  return { order, carded };
+}
+
+// The TON Connect request the Mini App passes to the customer's wallet. Re-prices an expired quote.
+async function payRequest(env, o) {
+  if (!isPayable(o)) return { error: 'This order is not waiting for payment.' };
+  if (new Date(o.quote_expires_at).getTime() <= Date.now() + 60_000) {
+    try { await requote(env, o); } catch (e) {
+      console.error('gram requote failed', e.message);
+      return { error: 'Could not get a live GRAM rate right now. Please try again in a minute.' };
     }
-    // Admin and agent hear about it once the payment clears on-chain (see gram.js).
-  } else {
-    await notifyAdmin(env, order, tgUser);
-    if (agentCode) {
-      const agent = await getAgent(env, agentCode);
-      await tg(env, 'sendMessage', {
-        chat_id: agent.user_id,
-        text: `🛒 New order #${order.id} from your customer — ${aed(total)}.\nYour commission ${aed(commission)} will be credited after delivery.`,
-      });
-    }
+    o = await getOrder(env, o.id);
+    await pushCheckoutState(env, o);
   }
-  return { order };
+  const tx = await buildPayTransaction(env, o);
+  if (tx.error) return tx;
+  return {
+    id: o.id, gram_amount: Number(o.gram_amount_nanotons) / 1e9, expires_at: o.quote_expires_at,
+    tx: { validUntil: tx.valid_until, network: '-239', messages: tx.messages }, // -239 = TON mainnet
+  };
 }
 
 async function setStatus(env, id, status, cq) {
@@ -257,7 +252,7 @@ async function handleUpdate(env, update) {
         const code = await attachReferral(env, user, args[0]);
         if (code) await bumpClick(env, code);
       }
-      return reply('Welcome to <b>Mommy Knows</b> 👶\nDiapers, wet wipes and napkins — <b>59.99 AED</b> per pack, cash on delivery.\n\nWant to earn? Send /agent to get your link and earn 10% on every sale.', { reply_markup: shopButton(env) });
+      return reply('Welcome to <b>Mommy Knows</b> 👶\nDiapers, wet wipes and napkins — <b>59.99 AED</b> per pack, paid with GRAM from your Telegram wallet.\n\nWant to earn? Send /agent to get your link and earn 10% on every sale.', { reply_markup: shopButton(env) });
     }
     case '/shop':
       return reply('Tap to open the shop 👇', { reply_markup: shopButton(env) });
@@ -351,6 +346,11 @@ export default {
         return json(res);
       }
 
+      // TON Connect (pay inside the Mini App): the wallet reads this manifest to show who is asking.
+      if (path === '/tonconnect-manifest.json') return json({ url: env.PUBLIC_URL, name: 'Mommy Knows', iconUrl: `${env.PUBLIC_URL}/icon.png` });
+      if (path === '/icon.png') return new Response(iconPng, { headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=86400' } });
+      if (path === '/tonconnect-ui.js') return new Response(tonconnectUiJs, { headers: { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'public, max-age=86400' } });
+
       if (path === '/api/products') return json({ products: PRODUCTS, commission: Number(env.COMMISSION_PERCENT), bot: env.BOT_USERNAME });
 
       if (path === '/api/click' && req.method === 'POST') {
@@ -366,17 +366,13 @@ export default {
         const auth = await verifyInitData(initData, env.BOT_TOKEN);
 
         if (path === '/api/order' && req.method === 'POST') {
-          // Outside Telegram (plain website) auth is null — order is still accepted, attributed by ?ref link.
-          if (initData && !auth) return json({ error: 'Invalid session, reopen the app' }, 401);
+          if (!auth?.user) return json({ error: initData ? 'Invalid session, reopen the app' : 'Open the shop inside Telegram to order and pay with GRAM.' }, 401);
           const ref = body.ref || auth?.start_param;
           const r = await createOrder(env, { ...body, ref }, auth?.user);
           if (r.error) return json(r, 400);
-          const gram = r.order.payment_method === 'gram' ? {
-            invoice_code: r.order.gram_invoice_code,
-            gram_amount: Number(r.order.gram_amount_nanotons) / 1e9,
-            expires_at: r.order.quote_expires_at,
-          } : undefined;
-          return json({ ok: true, id: r.order.id, total: r.order.total, payment_method: r.order.payment_method, gram });
+          // carded: the checkout widget is in the chat. Otherwise the Mini App pays right away.
+          const pay = r.carded ? null : await payRequest(env, r.order);
+          return json({ ok: true, id: r.order.id, total: r.order.total, carded: r.carded, pay });
         }
 
         if (!auth?.user) return json({ error: 'Open this inside Telegram' }, 401);
@@ -384,7 +380,7 @@ export default {
         if (path === '/api/me') {
           const user = await upsertUser(env, auth.user);
           if (auth.start_param) await attachReferral(env, user, auth.start_param);
-          const { results: orders } = await env.DB.prepare('SELECT id, items, total, status, created_at FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 30').bind(user.id).all();
+          const { results: orders } = await env.DB.prepare('SELECT id, items, total, status, created_at, payment_method, payment_status, gram_amount_nanotons, paid_amount_nanotons FROM orders WHERE user_id = ? ORDER BY id DESC LIMIT 30').bind(user.id).all();
           const agent = await getAgentByUser(env, user.id);
           let agentData = null;
           if (agent) {
@@ -392,6 +388,13 @@ export default {
             agentData = { code: agent.code, links: agentLinks(env, agent.code), stats: await agentStats(env, agent.code), sales };
           }
           return json({ user: { id: user.id, first_name: user.first_name }, orders, agent: agentData });
+        }
+
+        if (path === '/api/pay' && req.method === 'POST') {
+          const o = await getOrder(env, Number(body.id));
+          if (!o || o.user_id !== auth.user.id) return json({ error: 'Order not found' }, 404);
+          const p = await payRequest(env, o);
+          return p.error ? json(p, 400) : json({ ok: true, ...p });
         }
 
         if (path === '/api/agent' && req.method === 'POST') {

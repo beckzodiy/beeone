@@ -116,15 +116,9 @@ export async function pushCheckoutState(env, o) {
       chat_id: o.user_id, message_id: o.gram_widget_message_id, chat_data: JSON.stringify(widgetState(o)),
     });
   }
-  if (o.gram_pay_message_id) {
-    await tg(env, 'editMessageText', { chat_id: o.user_id, message_id: o.gram_pay_message_id, ...payMessage(env, o) });
-  }
 }
 
-// ---------- Fallback checkout: a plain message ----------
-// Used when Telegram refuses the widget (sendWidget -> INPUT_MEDIA_WIDGET_NOT_ALLOWED).
-// The customer pays from any TON wallet by address + amount + comment; the
-// poller matches it on-chain exactly as for the widget.
+// ---------- Transfer helpers (refund instructions) ----------
 const exactGram = (n) => { const v = BigInt(n); return `${v / 1_000_000_000n}.${(v % 1_000_000_000n).toString().padStart(9, '0')}`.replace(/\.?0+$/, ''); };
 const friendly = (addr) => { try { return Address.parse(addr).toString({ bounceable: false }); } catch { return addr; } };
 const tonkeeperLink = (to, nanotons, text) =>
@@ -139,33 +133,7 @@ function transferButtons(to, nanotons, comment, payLabel) {
   ];
 }
 
-function payMessage(env, o) {
-  const head = `💎 <b>Order #${o.id}</b> — ${aed(o.total)}`;
-  const st = widgetState(o).s;
-  if (o.payment_status === 'refunded') return { parse_mode: 'HTML', text: `${head}\n\n💸 Your GRAM payment was refunded.` };
-  if (st === 'paid') return { parse_mode: 'HTML', text: `${head}\n\n✅ <b>Paid ${exactGram(o.paid_amount_nanotons)} GRAM.</b> Thank you! We are preparing your delivery.` };
-  if (st === 'cod') return { parse_mode: 'HTML', text: `${head}\n\n💵 Switched to <b>cash on delivery</b>. Pay the courier when it arrives.` };
-  if (st === 'review') return { parse_mode: 'HTML', text: `${head}\n\n⚠️ We received a payment that does not match this order. We will contact you.` };
-  const exp = new Date(o.quote_expires_at);
-  const cash = [{ text: '💵 Pay cash on delivery instead', callback_data: `gc:${o.gram_invoice_code}` }];
-  if (exp.getTime() <= Date.now()) {
-    return { parse_mode: 'HTML', text: `${head}\n\n⏰ The GRAM price has expired. Get a new price to pay.`,
-      reply_markup: { inline_keyboard: [[{ text: '🔄 Get a new price', callback_data: `gn:${o.gram_invoice_code}` }], cash] } };
-  }
-  const hhmm = exp.toISOString().slice(11, 16);
-  return {
-    parse_mode: 'HTML',
-    text: `${head}\n\nSend exactly <b>${exactGram(o.gram_amount_nanotons)} GRAM</b>\nto <code>${friendly(env.GRAM_MERCHANT_ADDRESS)}</code>\nwith comment <code>${o.gram_invoice_code}</code>\n\n`
-      + `⚠️ The comment is required, without it we cannot match your payment.\nPrice valid until ${hhmm} UTC. We confirm automatically about a minute after you pay.`,
-    reply_markup: { inline_keyboard: [
-      ...transferButtons(env.GRAM_MERCHANT_ADDRESS, o.gram_amount_nanotons, o.gram_invoice_code, '💎 Pay in Tonkeeper'),
-      [{ text: '🔄 Check status', callback_data: `gs:${o.gram_invoice_code}` }],
-      cash,
-    ] },
-  };
-}
-
-// A GRAM order the customer can still pay (or re-price, or switch to cash).
+// A GRAM order the customer can still pay (or re-price).
 export const isPayable = (o) => o.payment_method === 'gram' && (o.payment_status === 'awaiting' || o.payment_status === 'expired')
   && o.status !== 'cancelled' && o.status !== 'delivered';
 
@@ -194,33 +162,11 @@ export async function requote(env, o) {
   ).bind(q.nanotons, q.rateAedPerGram, q.expiresAt, o.id).run();
 }
 
-export async function switchToCod(env, o, from) {
-  await env.DB.prepare("UPDATE orders SET payment_method = 'cod', payment_status = NULL WHERE id = ?").bind(o.id).run();
-  const fresh = await getOrder(env, o.id);
-  await notifyAdmin(env, fresh, from);
-  await notifyAgentOfOrder(env, fresh, '');
-}
-
-// Buttons under the fallback message (customer) and the refund buttons (admin).
-// Returns the toast text, or undefined if the callback is not ours.
+// Admin refund buttons. Returns the toast text, or undefined if the callback is not ours.
 export async function handleGramCallback(env, cq) {
   const [action, arg] = String(cq.data || '').split(':');
-  const isAdmin = String(cq.from.id) === String(env.ADMIN_ID);
-  if (action === 'rf' || action === 'rfo') return isAdmin ? refundInstructions(env, action, Number(arg)) : 'Admins only';
-  if (!['gc', 'gn', 'gs'].includes(action)) return undefined;
-
-  let o = await env.DB.prepare('SELECT * FROM orders WHERE gram_invoice_code = ?').bind(arg).first();
-  if (!o || o.user_id !== cq.from.id) return 'Order not found';
-  const open = o.payment_method === 'gram' && (o.payment_status === 'awaiting' || o.payment_status === 'expired');
-  let toast = '';
-  if (action === 'gc' && open) { await switchToCod(env, o, cq.from); toast = 'Switched to cash on delivery'; }
-  if (action === 'gn' && open) {
-    try { await requote(env, o); toast = 'New price locked'; } catch (e) { console.error('gram requote failed', e.message); toast = 'Could not get a live price, try again'; }
-  }
-  if (action === 'gs') toast = FINAL_PAID.includes(o.payment_status) ? 'Paid ✅' : 'Not received yet. It can take a minute after you pay.';
-  o = await getOrder(env, o.id);
-  await tg(env, 'editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, ...payMessage(env, o) });
-  return toast || 'Updated';
+  if (action !== 'rf' && action !== 'rfo') return undefined;
+  return String(cq.from.id) === String(env.ADMIN_ID) ? refundInstructions(env, action, Number(arg)) : 'Admins only';
 }
 
 // ---------- Refunds ----------
@@ -288,92 +234,6 @@ async function processOutgoingTransaction(env, txn) {
 
 export const getOrder = (env, id) => env.DB.prepare('SELECT * FROM orders WHERE id = ?').bind(id).first();
 
-// ---------- The widget itself ----------
-// The HTML is fixed once sent; everything that changes comes from chat_data.
-// Kept free of backticks and ${ so it can live in this template literal.
-function widgetHtml(o) {
-  const rows = JSON.parse(o.items).map((i) =>
-    `<div class=r><span>${esc(i.name)} × ${i.qty}</span><span>${aed(i.qty * i.price)}</span></div>`).join('');
-  return `<style>
-.r{display:flex;justify-content:space-between;gap:12px}
-.m{color:var(--tg-theme-hint-color);font-size:.85em}
-.g{font-size:1.6em;font-weight:700;margin-top:6px}
-button{width:100%;margin-top:8px}
-.l{background:none;color:var(--tg-theme-link-color)}
-hr{margin:8px 0}
-</style>
-<b>Order #${o.id}</b>
-${rows}
-<hr>
-<div class=r><b>Total</b><b>${aed(o.total)}</b></div>
-<div class=m>Delivery: ${esc(o.address)}</div>
-<div id=v></div>
-<script>
-var W=TelegramWidget,C=${JSON.stringify(o.gram_invoice_code)},v=document.getElementById('v'),S={},busy=0,note='';
-function read(){try{S=JSON.parse(W.chatData)||{}}catch(e){S={}}}
-function left(){return (S.exp||0)-Date.now()}
-function clock(){var l=Math.max(0,left()),s=Math.floor(l%60000/1000);return Math.floor(l/60000)+':'+(s<10?'0':'')+s}
-function btn(id,text,cls){return '<button id='+id+(cls?' class='+cls:'')+(busy?' disabled':'')+'>'+text+'</button>'}
-function render(){
-  var h='',s=S.s;
-  if(s==='paid')h='<p><b>✅ Paid '+S.g+' GRAM</b><br><span class=m>Thank you! We are preparing your delivery.</span></p>';
-  else if(s==='cod')h='<p><b>💵 Cash on delivery</b><br><span class=m>Order confirmed. Pay the courier when it arrives.</span></p>';
-  else if(s==='review')h='<p><b>⚠️ Payment needs a manual check</b><br><span class=m>We received a payment that does not match this order. We will contact you.</span></p>';
-  else if(s==='sent')h='<div class=g>'+S.g+' GRAM</div><p class=m>⏳ Payment sent. Confirming on the blockchain, usually about a minute.</p>'+btn('k','Check status','l');
-  else if(s==='awaiting'){
-    h='<div class=g>'+S.g+' GRAM</div>';
-    if(left()>0){
-      h+='<div class=m>Price locked for <span id=t>'+clock()+'</span></div>';
-      h+=W.wallet?btn('p','Pay with Wallet'):'<p class=m>Telegram Wallet is not available in this app. Update Telegram or pay cash.</p>';
-    }else h+='<div class=m>This price has expired.</div>'+btn('n','Get a new price');
-    h+=btn('c','Pay cash on delivery instead','l');
-  }
-  if(note)h+='<div class=m>'+note+'</div>';
-  v.innerHTML=h;
-}
-function take(a){
-  var r=null;try{r=JSON.parse(a&&a.result)}catch(e){}
-  if(r&&r.st)S=r.st;
-  note=r&&r.err||'';
-  return r;
-}
-function why(e){
-  var c=e&&e.code;
-  return c==='REJECTED'?'Cancelled in the wallet.':c==='BAD_REQUEST'?'The wallet refused this payment. Get a new price and try again.':c==='TIMEOUT'?'No answer yet. If you already paid, do not pay again: tap Check status.':'Something went wrong. Please try again.';
-}
-function run(p){busy=1;note='Please wait…';render();p.then(null,function(e){note=why(e)}).then(function(){busy=0;render()})}
-v.onclick=function(e){
-  var id=e.target&&e.target.id;
-  if(busy||!id)return;
-  if(id==='p')run(W.request('pay:'+C,{wallet:true}).then(function(a){
-    var r=take(a);
-    if(!r||!r.messages)return;
-    note='Confirm the payment in your wallet…';render();
-    return W.wallet.sendTransaction(r,'paid:'+C).then(take);
-  }));
-  else if(id==='n')run(W.request('new:'+C).then(take));
-  else if(id==='c')run(W.request('cod:'+C).then(take));
-  else if(id==='k')run(W.request('st:'+C).then(take));
-};
-W.onEvent('chatDataChanged',function(){read();if(!busy)note='';render()});
-setInterval(function(){
-  if(S.s!=='awaiting'||busy)return;
-  var t=document.getElementById('t');
-  if(t&&left()>0)t.textContent=clock();else if(t)render();
-},1000);
-read();render();W.ready&&W.ready();
-</script>`;
-}
-
-export function buildPayWidgetMessage(order) {
-  return {
-    chat_id: order.user_id,
-    html: widgetHtml(order),
-    chat_data: JSON.stringify(widgetState(order)),
-    allow_queries: true,
-  };
-}
-
 // ---------- Requests from the widget ----------
 // Never marks an order paid: only pollGramPayments() does, against the chain.
 // Order cards (card.js) send "<action>:<order id>"; the first checkout widgets,
@@ -407,7 +267,7 @@ export async function handleWidgetQuery(env, wq) {
       return reply('Could not get a live price right now. Try again in a moment.');
     }
   }
-  if (action === 'cod' && open) await switchToCod(env, o, wq.from);
+  if (action === 'cod' && open) return reply('Cash on delivery is no longer available. Please pay with GRAM.');
   return reply();
 }
 
@@ -445,7 +305,7 @@ async function processIncomingTransaction(env, txn) {
   const o = await env.DB.prepare('SELECT * FROM orders WHERE gram_invoice_code = ?').bind(comment).first();
 
   if (!o) return flag(`⚠️ Unmatched GRAM payment: ${formatNanotons(got)} GRAM from ${payer}, comment "${comment}" matches no order.\ntx ${txHash}`, null, got, 'unmatched payment');
-  if (o.payment_method !== 'gram') return flag(`⚠️ GRAM payment for order #${o.id}, which the customer switched to cash on delivery: ${formatNanotons(got)} GRAM from ${payer}. Refund it, or treat the order as prepaid.\ntx ${txHash}`, o.id, got, 'paid after switching to cash');
+  if (o.payment_method !== 'gram') return flag(`⚠️ GRAM payment for order #${o.id}, which is not a GRAM order: ${formatNanotons(got)} GRAM from ${payer}. Refund it, or treat the order as prepaid.\ntx ${txHash}`, o.id, got, 'payment for a non-GRAM order');
   if (o.payment_status !== 'awaiting' && o.payment_status !== 'expired') return flag(`⚠️ Duplicate GRAM payment for order #${o.id} (status "${o.payment_status}"): ${formatNanotons(got)} GRAM from ${payer}.\ntx ${txHash}`, o.id, got, 'duplicate payment');
 
   const expected = BigInt(o.gram_amount_nanotons);
@@ -466,7 +326,7 @@ async function processIncomingTransaction(env, txn) {
   await pushCheckoutState(env, fresh);
   if (problem) return flag(problem[0], o.id, got, problem[1]);
 
-  await notifyAdmin(env, fresh, null); // the same "new order" card a cash order gets at once, sent only now that it is paid
+  await notifyAdmin(env, fresh, null); // the "new order" card, sent only now that it is paid
   await admin(`💎 GRAM payment for order #${fresh.id}: ${formatNanotons(got)} GRAM (${aed(fresh.total)}) from ${payer}.\ntx ${txHash}`);
   await tg(env, 'sendMessage', { chat_id: fresh.user_id, text: `✅ Payment received for order #${fresh.id}. We'll get it ready for delivery!` });
   await notifyAgentOfOrder(env, fresh, ' (paid with GRAM)');
@@ -482,6 +342,11 @@ async function processIncomingTransaction(env, txn) {
 // node. The lt cursor makes this idempotent: each transaction is processed
 // once, in order.
 export async function pollGramPayments(env) {
+  // Unpaid orders don't linger: cancel them a day after they were placed. A payment that
+  // still arrives later is flagged to the admin as late, with a refund button.
+  await env.DB.prepare(
+    "UPDATE orders SET status = 'cancelled', payment_status = 'expired' WHERE payment_method = 'gram' AND payment_status IN ('awaiting', 'expired') AND status = 'pending' AND created_at < datetime('now', '-1 day')"
+  ).run();
   const headers = env.TONCENTER_API_KEY ? { 'X-API-Key': env.TONCENTER_API_KEY } : {};
   const state = await env.DB.prepare('SELECT * FROM gram_poll_state WHERE id = 1').first();
   const saveCursor = (lt, hash) =>

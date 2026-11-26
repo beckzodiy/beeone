@@ -1,6 +1,6 @@
 // The order card: one Telegram widget per order in the customer's chat.
 // It shows the items, a status tracker (Placed -> Confirmed -> Delivered), the
-// payment (GRAM via Telegram's wallet, or cash) and, once the order is done,
+// GRAM payment (Telegram's wallet) and, once the order is done,
 // "Order again". The HTML is fixed and generic: everything about the order is
 // in the widget's chat_data, so a reorder turns the same card into the new
 // order with editMessageWidgetData instead of sending a new widget.
@@ -10,7 +10,7 @@
 import cardHtml from './card.html';
 import { tg } from './telegram.js';
 import {
-  widgetState, buildPayTransaction, claimSentTransaction, requote, switchToCod, getOrder, isPayable,
+  widgetState, buildPayTransaction, claimSentTransaction, requote, getOrder, isPayable,
 } from './gram.js';
 import { reorderFrom } from './index.js';
 
@@ -87,12 +87,9 @@ export async function handleCardQuery(env, wq, action, id, arg) {
         }
       }
       return reply();
-    case 'cod':
-      if (open) await switchToCod(env, o, wq.from);
-      return reply();
     case 'again': {
       if (o.status !== 'delivered' && o.status !== 'cancelled') return reply();
-      const r = await reorderFrom(env, o, arg === 'g' ? 'gram' : 'cod', wq.message_id, wq.from);
+      const r = await reorderFrom(env, o, wq.message_id, wq.from);
       if (r.error) return reply(r.error);
       return answer({ st: cardState(await getOrder(env, r.order.id)) });
     }
